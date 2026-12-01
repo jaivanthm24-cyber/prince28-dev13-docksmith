@@ -48,6 +48,11 @@ class Settings(BaseSettings):
     ingest_job_timeout: int = 60  # seconds; a longer job is stopped and tried again
     ingest_max_tries: int = 3
 
+    # Chunking (Day 11). Two strategies: fixed (token window) and structure (headings/blocks).
+    chunk_strategy: str = "structure"
+    chunk_tokens: int = 400
+    chunk_overlap: int = 60
+
     @field_validator("database_url", mode="before")
     @classmethod
     def _normalize_db_url(cls, v: str) -> str:

@@ -17,7 +17,9 @@ from arq import Retry
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from docksmith.db.chunks import ChunkRepository
 from docksmith.db.models import Document, IngestItem
+from docksmith.ingest.chunk import chunk_pages
 from docksmith.ingest.fetch import RETRYABLE, HostGate, Robots, Source, fetch_one
 from docksmith.ingest.parse import ParseError, parse_file
 from docksmith.ingest.store import document_id, save_document, save_failure
@@ -128,6 +130,7 @@ async def process(ctx: dict, session: AsyncSession, item: IngestItem) -> tuple[s
     pages = int(document.metadata_.get("pages", 0))
     task = ctx.get("extract")  # None when there is no extract prompt or no model key
     note = document.metadata_.get("extract") or {}
+    chunks, problem = ChunkRepository(session), ""
     if task and (note.get("prompt") != task["version"] or "error" in note):
         await ctx["pace"].wait()
         text = await document_text(session, document, task["chars"])
@@ -136,8 +139,40 @@ async def process(ctx: dict, session: AsyncSession, item: IngestItem) -> tuple[s
         )
         await save(session, document, result, task["version"])
         if result.record is None:
-            raise Permanent(f"extract: {result.errors[-1][:200]}")
-        status = "done"
+            # Keep chunking the document text even when metadata validation fails.
+            problem = f"extract: {result.errors[-1][:200]}"
+        else:
+            await chunks.refresh_metadata(document)
+            status = "done"
+
+    settings = ctx["settings"]
+    if not await chunks.exists(document.id, settings.chunk_strategy):
+        try:
+            doc_pages = await chunks.pages(document.id)
+            pieces = chunk_pages(
+                doc_pages,
+                settings.chunk_strategy,
+                settings.chunk_tokens,
+                settings.chunk_overlap,
+            )
+            written = await chunks.replace(document, settings.chunk_strategy, pieces)
+            logger.info(
+                "chunked %s strategy=%s chunks=%s",
+                document.external_id,
+                settings.chunk_strategy,
+                written,
+            )
+            status = "done"
+        except Exception:
+            logger.exception(
+                "chunking failed for document %s (%s)",
+                document.external_id,
+                settings.chunk_strategy,
+            )
+            raise
+
+    if problem:
+        raise Permanent(problem)
     return status, pages
 
 
