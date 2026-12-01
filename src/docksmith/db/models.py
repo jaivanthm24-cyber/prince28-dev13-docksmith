@@ -54,6 +54,9 @@ class Document(Base):
     pages: Mapped[list["Page"]] = relationship(
         back_populates="document", cascade="all, delete-orphan"
     )
+    chunks: Mapped[list["Chunk"]] = relationship(
+        back_populates="document", cascade="all, delete-orphan"
+    )
 
     __table_args__ = (
         Index("ix_documents_doc_type", "doc_type"),
@@ -160,3 +163,53 @@ class IngestItem(Base):
     )
 
     job: Mapped[IngestJob] = relationship(back_populates="items")
+
+
+class Chunk(Base):
+    """One searchable piece of a document, with position, section path, and metadata copy."""
+
+    __tablename__ = "chunks"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    document_id: Mapped[int] = mapped_column(
+        ForeignKey("documents.id", ondelete="CASCADE"), index=True
+    )
+    strategy: Mapped[str] = mapped_column(String(32))
+    kind: Mapped[str] = mapped_column(String(20), server_default="chunk")
+    ordinal: Mapped[int]
+    page_no: Mapped[int]
+    page_end: Mapped[int]
+    headings: Mapped[list[str]] = mapped_column(JSONB, server_default="[]")
+    metadata_: Mapped[dict[str, Any]] = mapped_column(
+        "metadata", JSONB, server_default=text("'{}'::jsonb")
+    )
+    text: Mapped[str] = mapped_column(Text)
+    tokens: Mapped[int]
+    sha256: Mapped[str] = mapped_column(String(64), index=True)
+    parent_id: Mapped[int | None] = mapped_column(
+        ForeignKey("chunks.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    document: Mapped[Document] = relationship(back_populates="chunks")
+    parent: Mapped["Chunk | None"] = relationship(remote_side=[id], back_populates="children")
+    children: Mapped[list["Chunk"]] = relationship(back_populates="parent")
+
+    __table_args__ = (
+        UniqueConstraint(
+            "document_id",
+            "strategy",
+            "ordinal",
+            name="uq_chunks_document_strategy_ordinal",
+        ),
+        CheckConstraint("ordinal >= 0", name="chunk_ordinal_non_negative"),
+        CheckConstraint("page_no >= 1", name="chunk_page_no_positive"),
+        CheckConstraint("page_end >= page_no", name="chunk_page_end_ge_page_no"),
+        Index("ix_chunks_strategy_kind", "strategy", "kind"),
+        Index(
+            "ix_chunks_metadata_gin",
+            "metadata",
+            postgresql_using="gin",
+            postgresql_ops={"metadata": "jsonb_path_ops"},
+        ),
+    )

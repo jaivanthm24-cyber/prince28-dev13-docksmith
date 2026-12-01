@@ -661,3 +661,53 @@ curl -s "https://prince28-dev13-docksmith.onrender.com/v1/documents?language=en&
 
 ### One thing that went wrong today, and how I fixed it
 Docker Compose initially had the old API image running on port 8000 from last week, causing a port conflict when launching `poe dev`. Running `docker compose stop api` freed up port 8000 for local development while keeping the background Redis container healthy on port 6379.
+
+---
+
+## D11 · Chunking
+
+### Implementation Details
+- **Database Model & Migration**: Added `Chunk` (`chunks` table) in `src/docksmith/db/models.py` via Alembic migration `7e73defc36cd_add_chunks_table.py`. Each row stores `text`, `document_id`, `strategy`, `kind` (`chunk` or `parent`), `ordinal`, `page_no`, `page_end`, `headings`, denormalised `metadata` (JSONB + GIN index), `tokens`, `sha256`, and nullable `parent_id` (self-referential FK for small-to-big retrieval). Enforces unique `(document_id, strategy, ordinal)` constraints so re-chunking is atomic and idempotent.
+- **Chunking Engine (`src/docksmith/ingest/chunk.py`)**:
+  - Reuses `estimate_tokens` (`len(text) // 4`) from `docksmith.llm.gateway` and `HEADING` / `FENCE` / `heading_title` helpers from `docksmith.ingest.parse`.
+  - **`fixed`**: Sliding token/word window (`chunk_tokens=400`, `chunk_overlap=60`) across sorted pages without dropping tokens, carrying ~60 tokens of overlap across boundaries and tracking active headings and `page_no`–`page_end` spans.
+  - **`structure`**: Parses pages into Markdown headings, fenced code blocks, tables, lists, and paragraphs; groups blocks per section path; packs paragraphs up to `max_tokens`; preserves tables and code blocks whole up to `3 * max_tokens` (splitting giant tables between rows with repeated header+separator rows, and splitting giant code blocks cleanly between lines with re-opened fences); splits long lists between items and long paragraphs between sentences; merges tiny intra-section fragments; and creates `parent` chunks (up to 1,200 tokens) linking neighbouring child chunks within multi-chunk sections.
+- **Repository & Worker Integration**: Added `ChunkRepository` in `src/docksmith/db/chunks.py` (`pages`, `exists`, transactional `replace`, and `refresh_metadata`). Connected chunking into `src/docksmith/workers/ingest.py`: every ingested document is chunked under `settings.chunk_strategy`, metadata extraction failures still keep their text chunked before failing the job item, and extracted metadata updates refresh existing chunk metadata.
+
+### Corpus Evaluation Results (236 Documents / 632 Pages)
+
+```text
+$ uv run python scripts/chunk_corpus.py --strategy all
+strategy=fixed docs=236 skipped=0 chunks=1116 parents=0 failed=0 ms=92828
+strategy=structure docs=236 skipped=0 chunks=2113 parents=157 failed=0 ms=96089
+```
+
+Measured with `uv run python scripts/chunk_stats.py --samples 5 --seed 42`:
+
+| Strategy | Docs | Chunks | Parents | p10 | Median | p90 | Max | Tiny (<50) | Over (>400) | Exact Duplicates |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `fixed` | 236 | 1,116 | 0 | 170 | 398 | 399 | 400 | 33 | 0 | 0 |
+| `structure` | 236 | 2,113 | 157 | 24 | 127 | 352 | 1,171 | 432 | 41 | 100 |
+
+- In `structure`, chunks exceeding 400 tokens (`41` total) are primarily Markdown tables and Dockerfile/YAML/CLI code blocks intentionally preserved intact (up to `3 * 400 = 1,200` tokens; max `1,171`), plus 3 edge blocks merged slightly past 400 (`406–429` tokens).
+- `100` exact duplicate chunk hashes in `structure` reflect repeated boilerplate sections across Docker docs (e.g., identical prerequisite notes and resource links), which the Day 12 embedding cache will deduplicate by `sha256`.
+
+### Spot Check: 5 Random Chunks per Strategy (`--seed 42`)
+
+#### `fixed` samples
+1. **`[id=229]` `Synopsis` (p. 4–5, 394 tokens, headings `['Synopsis', 'Node assignment']`, kind `guideline`, year `2024`)**: Starts mid-sentence with the standalone word `"Native"` and cuts abruptly inside the `docker buildx ls` console output (`builder-arm64`).
+2. **`[id=52]` `Overview` (p. 23–23, 399 tokens, headings `['syntax=docker/dockerfile:1', 'COPY', 'COPY --from']`, kind `reference`, year `2024`)**: Starts mid-sentence with `"instruction."` and ends mid-sentence inside `### COPY --chown` (`"Without this flag,"`).
+3. **`[id=564]` `Purpose of attestations` (p. 2–3, 397 tokens, headings `['Purpose of attestations', 'Creating attestations', 'Driver and image store support']`, kind `guideline`, year `2024`)**: Starts mid-sentence (`"with --load instead"`) and slices halfway through the in-toto SBOM JSON example block.
+4. **`[id=502]` `update-dockerhub-desc.md` (p. 1–1, 317 tokens, headings `[]`, kind `guideline`, year `2024`)**: Short single-page file fits cleanly in one window, though frontmatter YAML and workflow steps are combined indiscriminately.
+5. **`[id=458]` `Version pinning` (p. 2–4, 395 tokens, headings `['Version pinning', 'BuildKit Daemon configuration', 'Max parallelism']`, kind `guideline`, year `2024`)**: Starts mid-sentence (`"the append option."`), packs a partial table, and cuts inside a GitHub Actions YAML snippet right after `uses:`.
+
+#### `structure` samples
+1. **`[id=1634]` `Use multi-stage builds` (p. 1–1, 112 tokens, headings `[]`, kind `tutorial`, year `2024`)**: Opening frontmatter and introductory paragraph for multi-stage builds — readable and self-contained.
+2. **`[id=1241]` `Overview` (p. 28–29, 288 tokens, headings `['Overview', 'ENTRYPOINT', 'Shell form ENTRYPOINT example']`, kind `reference`, year `2024`, `parent_id=1141`)**: Complete `### Shell form ENTRYPOINT example` explanation paired with its intact `dockerfile` and `console` examples (`docker stop` / `PID 1`), linked to a parent section chunk (`parent_id=1141`).
+3. **`[id=2361]` `Multi-stage Dockerfile` (p. 2–2, 44 tokens, headings `['Multi-stage Dockerfile', 'Additional resources']`, kind `guideline`, year `2024`)**: Self-contained `## Additional resources` link section cleanly scoped under its heading.
+4. **`[id=2230]` `Prerequisites` (p. 1–1, 64 tokens, headings `['Prerequisites']`, kind `guideline`, year `2024`)**: Complete Buildx/BuildKit version requirement list intact with zero truncation.
+5. **`[id=2140]` `How to use these examples` (p. 1–1, 71 tokens, headings `['How to use these examples']`, kind `tutorial`, year `2024`)**: All 4 numbered steps preserved cleanly under `## How to use these examples`.
+
+### Strategy Comparison & Final Decision
+- **Comparison**: `fixed` keeps chunk sizes uniform (median `398`, 0 over limit) but repeatedly severs mid-sentence (`4/5` random samples opened mid-fragment) and breaks mid-Dockerfile/YAML/JSON code blocks and tables. `structure` produces smaller, topically cohesive chunks (median `127`, `p90 = 352`) that preserve section headings, Dockerfile/Compose examples, and Markdown tables intact while supporting small-to-big parent expansion (`157` parent chunks).
+- **Decision**: **Selected `structure` (`chunk_tokens=400`) as DockSmith's default strategy** (`CHUNK_STRATEGY=structure`). DockSmith answers technical Docker/Compose questions referencing CLI flags, YAML attributes, Dockerfile syntax, and multi-row option tables; preserving complete code blocks, tables with headers, and accurate heading paths yields cleaner retrieval matches and trustworthy citations without overlap duplication.
