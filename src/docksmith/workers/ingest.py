@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from docksmith.db.chunks import ChunkRepository
 from docksmith.db.models import Document, IngestItem
 from docksmith.ingest.chunk import chunk_pages
+from docksmith.ingest.embed import EmbeddingError, embed_chunks
 from docksmith.ingest.fetch import RETRYABLE, HostGate, Robots, Source, fetch_one
 from docksmith.ingest.parse import ParseError, parse_file
 from docksmith.ingest.store import document_id, save_document, save_failure
@@ -170,6 +171,24 @@ async def process(ctx: dict, session: AsyncSession, item: IngestItem) -> tuple[s
                 settings.chunk_strategy,
             )
             raise
+
+    embedder = ctx.get("embedder")  # None without a key: chunks are stored, not embedded
+    if embedder:
+        try:
+            made = await embed_chunks(
+                session,
+                embedder,
+                settings.chunk_strategy,
+                batch=settings.embed_batch,
+                pace=ctx.get("embed_pace"),
+                document_id=document.id,
+            )
+            if made["embedded"]:
+                status = "done"
+        except EmbeddingError as error:
+            if error.status in (400, 401, 403, 404):  # wrong key or model: retrying won't help
+                raise Permanent(f"embed: {error}") from error
+            raise  # 429, 5xx, network: queue tries again
 
     if problem:
         raise Permanent(problem)

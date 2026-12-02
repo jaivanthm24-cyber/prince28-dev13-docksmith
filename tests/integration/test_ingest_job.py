@@ -9,8 +9,9 @@ from sqlalchemy import func, select
 
 from docksmith.config import Settings
 from docksmith.db.ingest_jobs import IngestRepository
-from docksmith.db.models import Document, IngestItem, IngestJob, ParseFailure
+from docksmith.db.models import Chunk, Document, EmbeddingCache, IngestItem, IngestJob, ParseFailure
 from docksmith.db.session import make_engine, make_sessionmaker
+from docksmith.ingest.embed import EmbeddingError, FakeEmbedder
 from docksmith.llm.gateway import FakeLLM, LLMError, LLMGateway
 from docksmith.workers.ingest import Pace, ingest_document
 
@@ -33,7 +34,7 @@ async def world(database_url, tmp_path):
     engine = make_engine(settings)
     sessionmaker = make_sessionmaker(engine)
     async with sessionmaker() as session:
-        for table in (Document, ParseFailure, IngestJob):
+        for table in (EmbeddingCache, Chunk, Document, ParseFailure, IngestJob):
             await session.execute(table.__table__.delete())
         await session.commit()
     (tmp_path / "fees.md").write_text("# Fee rules\n\nFees change in 2024.", encoding="utf-8")
@@ -151,3 +152,36 @@ async def test_a_document_that_keeps_killing_the_worker_is_given_up(world):
     assert await ingest_document(ctx, item_id) == "failed"
     assert "never finished" in (await world["item"](item_id)).error
     assert await world["count"](Document) == 0  # it was not touched a fourth time
+
+
+async def test_worker_embeds_new_document_chunks_and_fails_fast_on_bad_key(world):
+    ctx, llm = world["ctx"], world["llm"]
+    embedder = FakeEmbedder(model="fake-worker", dims=16)
+    ctx["embedder"] = embedder
+    llm.script = [GOOD]
+
+    _, (first,) = await world["queue"](world["record"]("fees.md"))
+    assert await ingest_document(ctx, first) == "done"
+    assert await world["count"](EmbeddingCache) == 1
+    assert embedder.calls == 1
+
+    # A second queued copy hits the chunk+embedding cache without another embedder call.
+    _, (second,) = await world["queue"](world["record"]("fees.md"))
+    assert await ingest_document(ctx, second) == "skipped"
+    assert embedder.calls == 1
+
+    # A 401/404 EmbeddingError goes straight to failed without retries.
+    class BadKeyEmbedder:
+        model = "bad"
+        dims = 16
+
+        async def embed(self, texts: list[str], *, query: bool = False):
+            raise EmbeddingError("HTTP 401: bad key", status=401)
+
+    async with ctx["sessionmaker"]() as session:
+        await session.execute(EmbeddingCache.__table__.delete())
+        await session.commit()
+    ctx["embedder"] = BadKeyEmbedder()
+    _, (third,) = await world["queue"](world["record"]("fees.md"))
+    assert await ingest_document(ctx, third) == "failed"
+    assert (await world["item"](third)).error.startswith("embed: HTTP 401")

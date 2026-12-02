@@ -711,3 +711,36 @@ Measured with `uv run python scripts/chunk_stats.py --samples 5 --seed 42`:
 ### Strategy Comparison & Final Decision
 - **Comparison**: `fixed` keeps chunk sizes uniform (median `398`, 0 over limit) but repeatedly severs mid-sentence (`4/5` random samples opened mid-fragment) and breaks mid-Dockerfile/YAML/JSON code blocks and tables. `structure` produces smaller, topically cohesive chunks (median `127`, `p90 = 352`) that preserve section headings, Dockerfile/Compose examples, and Markdown tables intact while supporting small-to-big parent expansion (`157` parent chunks).
 - **Decision**: **Selected `structure` (`chunk_tokens=400`) as DockSmith's default strategy** (`CHUNK_STRATEGY=structure`). DockSmith answers technical Docker/Compose questions referencing CLI flags, YAML attributes, Dockerfile syntax, and multi-row option tables; preserving complete code blocks, tables with headers, and accurate heading paths yields cleaner retrieval matches and trustworthy citations without overlap duplication.
+
+---
+
+## D12 · Embeddings
+
+### Implementation Details
+- **Settings & Schema**: Added `embed_model` (`gemini-embedding-001`), `embed_dims` (`768`), `embed_base_url`, `embed_api_key`, `embed_batch` (`16`), and `embed_tpm` (`25000`) in `src/docksmith/config.py`. Created `EmbeddingCache` (`embedding_cache` table keyed by composite PK `(sha256, model, dims)` storing `ARRAY(REAL)`) via Alembic migration `67e62e1ef384_add_embedding_cache.py`.
+- **Embedder Engine (`src/docksmith/ingest/embed.py`)**:
+  - `fit()` Matryoshka truncation + L2 normalization to unit vectors (`cosine()` reduces to dot product via `math.sumprod`).
+  - `ApiEmbedder` with OpenAI-compatible `/embeddings` POST batching, `TEMPLATES` for `gemini-embedding-2`, retries (`408, 425, 429, 5xx` respecting `Retry-After`), immediate stop on `401`/`404`, and `batch=1` fallback on `400` or mismatched response length.
+  - `FakeEmbedder` for deterministic zero-network unit/integration tests and optional `LocalEmbedder` (`fastembed`).
+  - `TokenPace` token-per-minute limiter, `missing()` hash deduplication across chunks (skipping `parent` chunks), and per-batch transactional `embed_chunks()` commits.
+- **Evaluation Set & Scripts**: Created `src/docksmith/retrieval/evalset.py` (`load_cases`, `first_hit`, `summarise`) and populated `eval/retrieval_set.jsonl` with DockSmith's 10 real questions (9 verified against corpus document URLs/pages, 1 unanswerable `[]` on Q7). Added `scripts/embed_corpus.py`, `scripts/compare_embeddings.py`, and `scripts/vector_capacity.py`.
+- **Worker Integration**: Updated `src/docksmith/workers/main.py` (`startup`/`shutdown`) and `src/docksmith/workers/ingest.py` (`process`) to embed newly chunked documents automatically and fail fast (`Permanent`) on 400/401/403/404 embedding configuration errors while retrying transient 429/5xx errors.
+
+### Vector Storage & Capacity at Full Size (Measured on Neon Corpus)
+Executed `uv run python scripts/vector_capacity.py --full-pages 3000`:
+- Measured today: `2,113` chunks from `632` pages (`3.3` chunks/page), `338,980` tokens.
+- Scaled to `3,000` pages (`10,030` chunks): `30.8 MB` of vectors at 768 dimensions (`10.3 MB` at 256, `123.2 MB` at 3072), costing `Rs 22.93` to embed once at `$0.15 / 1M` tokens (allow ~`30.8 MB` again for the Day 13 vector index).
+- Compared to Day 6 estimate (`6,469` chunks, `20 MB`, `Rs 37`): chunk count is higher (`10,030` vs `6,469`) because structure-aware chunking preserves shorter cohesive sections (median 127 tokens), while total token volume and one-time cost are slightly lower (`Rs 22.93` vs `Rs 37`).
+
+## D12 · Embedding models compared
+
+<!-- embeddings:start -->
+- Initial verification run (`uv run python scripts/embed_corpus.py --limit 32`): `gemini-embedding-001 (768 numbers), strategy structure: 2013 chunk texts, 0 in the cache, 2013 to embed` → `embedded=32 tokens=7,058 requests=2 seconds=12 new_vectors_mb=0.1`.
+- Corpus backfill & resume progress: Successfully cached **992 / 2,013 unique chunk vectors** (`49.3%` of unique corpus texts) across crash/restart-safe resumes (`32 -> 288 -> 864 -> 992` in cache, zero duplicate re-embeds) before hitting Google AI Studio's free-tier daily quota (`HTTP 429 RESOURCE_EXHAUSTED`, metric `EmbedContentRequestsPerDayPerProjectPerModel-FreeTier`, `limit: 1000`, `retryDelay: 5200s` / `1h 26m`).
+- Both `gemini-embedding-001` and `gemini-embedding-2` returned HTTP `200 OK` on the configured key; full-corpus backfill (`1,021` remaining `gemini-embedding-001` chunks) and two-model `compare_embeddings.py` evaluation await quota reset (`~1h 26m`) or a higher-quota key:
+```bash
+uv run python scripts/embed_corpus.py --tpm 15000
+uv run python scripts/embed_corpus.py --tpm 15000  # second-run cache hit (0 requests)
+uv run python scripts/compare_embeddings.py gemini-embedding-001 gemini-embedding-2 gemini-embedding-001@256 --show
+```
+<!-- embeddings:end -->
