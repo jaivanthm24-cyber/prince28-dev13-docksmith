@@ -38,3 +38,22 @@ Assumptions: 4 characters per token, 400-token chunks, 768-dimension embeddings 
 3. Chunk count (6,469) and tokens per page (750), since Docker code blocks and tables differ from standard prose; I will measure real chunk counts after Day 8 parsing.
 4. At 10x growth (30,000 pages), embedding costs ~$3.90 (Rs 370) and Postgres storage reaches ~310 MB, still fitting within Neon's 500 MB limit.
    However, indexing with pgvector will require memory budgeting and HNSW/IVFFlat index tuning for fast vector search.
+
+## Vectors (Day 12)
+
+<!-- vectors:start -->
+Measured today: 2,113 chunks from 632 pages = 3.3 chunks per page, 338,980 tokens.
+
+| | Today | Full target (3,000 pages) |
+|---|---|---|
+| Chunks | 2,113 | 10,030 |
+| Vectors at 768 numbers | 6.5 MB | 30.8 MB |
+| The same at 3072 numbers | 26.0 MB | 123.2 MB |
+| The same at 256 numbers | 2.2 MB | 10.3 MB |
+| Embedding everything once, list price | Rs 4.83 | Rs 22.93 |
+
+Rule: memory = chunks x numbers per vector x 4 bytes. Allow the same again for the index.
+For 1,000,000 chunks at 768 numbers: 3.1 GB of vectors.
+<!-- vectors:end -->
+
+Compared to the Day 6 estimate (`6,469` chunks, `20 MB` vectors, `Rs 37`), real structure-aware chunking yields `10,030` chunks at 3,000 pages (`30.8 MB` at 768 dims, ~`61.6 MB` including the index) and lower embedding token cost (`Rs 22.93`).
