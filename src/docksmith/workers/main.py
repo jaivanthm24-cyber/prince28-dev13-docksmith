@@ -13,6 +13,7 @@ from docksmith.config import Settings, get_settings
 from docksmith.db.ingest_jobs import IngestRepository
 from docksmith.db.llm_calls import make_recorder
 from docksmith.db.session import make_engine, make_sessionmaker
+from docksmith.ingest.embed import TokenPace, build_embedder
 from docksmith.ingest.fetch import make_client
 from docksmith.llm.doc_meta import DocMeta
 from docksmith.llm.gateway import build_gateway
@@ -35,6 +36,10 @@ async def startup(ctx: dict) -> None:
     ctx["gateway"] = build_gateway(settings, make_recorder(ctx["sessionmaker"]))
     ctx["http"] = make_client(2)
     ctx["pace"] = Pace(settings.ingest_rpm)
+    ctx["embedder"] = build_embedder(settings)
+    ctx["embed_pace"] = TokenPace(settings.embed_tpm)
+    if ctx["embedder"] is None:
+        logger.warning("no GEMINI_API_KEY / EMBED_API_KEY: chunks are stored, not embedded")
     ctx["extract"] = None
     if ctx["gateway"].providers:
         try:
@@ -56,6 +61,8 @@ async def startup(ctx: dict) -> None:
 
 
 async def shutdown(ctx: dict) -> None:
+    if ctx.get("embedder") and hasattr(ctx["embedder"], "aclose"):
+        await ctx["embedder"].aclose()
     await ctx["http"].aclose()
     await ctx["engine"].dispose()
 
