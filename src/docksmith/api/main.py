@@ -8,7 +8,7 @@ from fastapi import APIRouter, FastAPI
 
 from docksmith.api.errors import register_error_handlers
 from docksmith.api.middleware import request_context
-from docksmith.api.routes import chat, documents, health, ingest
+from docksmith.api.routes import chat, documents, health, ingest, search
 from docksmith.config import Settings, get_settings
 from docksmith.db.llm_calls import make_recorder
 from docksmith.db.session import make_engine, make_sessionmaker
@@ -38,6 +38,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 await worker
         if getattr(app.state, "queue", None):
             await app.state.queue.close()
+        embedder = getattr(app.state, "embedder", None)
+        if embedder and hasattr(embedder, "aclose"):
+            await embedder.aclose()
         await engine.dispose()  # close every pooled connection on shutdown
 
     app = FastAPI(title=settings.app_name, version="0.2.0", lifespan=lifespan)
@@ -54,6 +57,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     v1.include_router(documents.router)
     v1.include_router(chat.router)
     v1.include_router(ingest.router)
+    v1.include_router(search.router)
     app.include_router(health.router)
     app.include_router(v1)
     return app

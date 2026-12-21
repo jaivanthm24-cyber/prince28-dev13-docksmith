@@ -711,3 +711,91 @@ Measured with `uv run python scripts/chunk_stats.py --samples 5 --seed 42`:
 ### Strategy Comparison & Final Decision
 - **Comparison**: `fixed` keeps chunk sizes uniform (median `398`, 0 over limit) but repeatedly severs mid-sentence (`4/5` random samples opened mid-fragment) and breaks mid-Dockerfile/YAML/JSON code blocks and tables. `structure` produces smaller, topically cohesive chunks (median `127`, `p90 = 352`) that preserve section headings, Dockerfile/Compose examples, and Markdown tables intact while supporting small-to-big parent expansion (`157` parent chunks).
 - **Decision**: **Selected `structure` (`chunk_tokens=400`) as DockSmith's default strategy** (`CHUNK_STRATEGY=structure`). DockSmith answers technical Docker/Compose questions referencing CLI flags, YAML attributes, Dockerfile syntax, and multi-row option tables; preserving complete code blocks, tables with headers, and accurate heading paths yields cleaner retrieval matches and trustworthy citations without overlap duplication.
+
+---
+
+## D12 · Embeddings
+
+### Implementation Details
+- **Settings & Schema**: Added `embed_model` (`gemini-embedding-001`), `embed_dims` (`768`), `embed_base_url`, `embed_api_key`, `embed_batch` (`16`), and `embed_tpm` (`25000`) in `src/docksmith/config.py`. Created `EmbeddingCache` (`embedding_cache` table keyed by composite PK `(sha256, model, dims)` storing `ARRAY(REAL)`) via Alembic migration `67e62e1ef384_add_embedding_cache.py`.
+- **Embedder Engine (`src/docksmith/ingest/embed.py`)**:
+  - `fit()` Matryoshka truncation + L2 normalization to unit vectors (`cosine()` reduces to dot product via `math.sumprod`).
+  - `ApiEmbedder` with OpenAI-compatible `/embeddings` POST batching, `TEMPLATES` for `gemini-embedding-2`, retries (`408, 425, 429, 5xx` respecting `Retry-After`), immediate stop on `401`/`404`, and `batch=1` fallback on `400` or mismatched response length.
+  - `FakeEmbedder` for deterministic zero-network unit/integration tests and optional `LocalEmbedder` (`fastembed`).
+  - `TokenPace` token-per-minute limiter, `missing()` hash deduplication across chunks (skipping `parent` chunks), and per-batch transactional `embed_chunks()` commits.
+- **Evaluation Set & Scripts**: Created `src/docksmith/retrieval/evalset.py` (`load_cases`, `first_hit`, `summarise`) and populated `eval/retrieval_set.jsonl` with DockSmith's 10 real questions (9 verified against corpus document URLs/pages, 1 unanswerable `[]` on Q7). Added `scripts/embed_corpus.py`, `scripts/compare_embeddings.py`, and `scripts/vector_capacity.py`.
+- **Worker Integration**: Updated `src/docksmith/workers/main.py` (`startup`/`shutdown`) and `src/docksmith/workers/ingest.py` (`process`) to embed newly chunked documents automatically and fail fast (`Permanent`) on 400/401/403/404 embedding configuration errors while retrying transient 429/5xx errors.
+
+### Vector Storage & Capacity at Full Size (Measured on Neon Corpus)
+Executed `uv run python scripts/vector_capacity.py --full-pages 3000`:
+- Measured today: `2,113` chunks from `632` pages (`3.3` chunks/page), `338,980` tokens.
+- Scaled to `3,000` pages (`10,030` chunks): `30.8 MB` of vectors at 768 dimensions (`10.3 MB` at 256, `123.2 MB` at 3072), costing `Rs 22.93` to embed once at `$0.15 / 1M` tokens (allow ~`30.8 MB` again for the Day 13 vector index).
+- Compared to Day 6 estimate (`6,469` chunks, `20 MB`, `Rs 37`): chunk count is higher (`10,030` vs `6,469`) because structure-aware chunking preserves shorter cohesive sections (median 127 tokens), while total token volume and one-time cost are slightly lower (`Rs 22.93` vs `Rs 37`).
+
+## D12 · Embedding models compared
+
+<!-- embeddings:start -->
+| Model @ size | Hit@5 | MRR | Vectors | MB | ms per question | Best score: answerable (median) | unanswerable (max) |
+|---|---|---|---|---|---|---|---|
+| local:BAAI/bge-small-en-v1.5 @ 384 | 89% | 0.66 | 2,113 | 3.2 | 25 | 0.80 | 0.65 |
+| local:sentence-transformers/all-MiniLM-L6-v2 @ 384 | 89% | 0.60 | 2,113 | 3.2 | 13 | 0.66 | 0.33 |
+
+Rank of the first right chunk for every question (- = not in the top 20):
+
+| # | Question | local:BAAI/bge-small-en-v1.5 @ 384 | local:sentence-transformers/all-MiniLM-L6-v2 @ 384 |
+|---|---|---|---|
+| 1 | What is a multi-stage build? | 1 | 1 |
+| 2 | What is the difference between CMD and ENTRYPOINT? | 2 | 5 |
+| 3 | Is the version key still needed in compose.yaml? | 6 | 1 |
+| 4 | Our FastAPI image is 1.8 GB on python:3.12, rebuilds take 9 minutes af | 2 | 1 |
+| 5 | Compare bind mounts, named volumes and tmpfs mounts. | 1 | 3 |
+| 6 | Why did our production container restart at 2 a.m.? | 1 | 1 |
+| 7 | Why is the MAINTAINER instruction deprecated in Dockerfiles and what s | 1 | - |
+| 8 | How does BuildKit cache mount (--mount=type=cache) speed up package in | 4 | 2 |
+| 9 | What is the difference between running Docker in rootless mode versus  | 2 | 3 |
+<!-- embeddings:end -->
+
+### Gemini Backfill Status & Model Choice
+- **`gemini-embedding-001 @ 768` resumable backfill**: Advanced from `992` to **`1,649 / 2,013`** unique chunk vectors cached in Neon Postgres (`81.9%` complete, `364` chunks remaining) before hitting Google AI Studio's free-tier daily quota (`EmbedContentRequestsPerDayPerUserPerProjectPerModel-FreeTier`, `limit: 1000`, `retryDelay: 72316s`).
+- **2-Model Comparison (Full 2,013-text corpus via `fastembed` local CPU models)**:
+  - `local:BAAI/bge-small-en-v1.5 @ 384`: **Hit@5 = 89%** (`8/9`; only miss Q3 at rank `6`), **MRR = 0.66**, `2,113` vectors (`3.2 MB`), `25 ms/question`. Second-run cache hit: `embedded=0 requests=0 seconds=1`.
+  - `local:sentence-transformers/all-MiniLM-L6-v2 @ 384`: **Hit@5 = 89%** (`8/9`; missed Q8 `MAINTAINER` outside top 20 `-`), **MRR = 0.60**, `2,113` vectors (`3.2 MB`), `13 ms/question`. Second-run cache hit: `embedded=0 requests=0 seconds=1`.
+- **Choice**: Selected **`local:BAAI/bge-small-en-v1.5 @ 384`** for local/offline evaluation and zero-quota corpus backfill (**89% Hit@5**, higher **MRR 0.66 vs 0.60**, zero misses beyond rank 6, and `3.2 MB` vector footprint). Retained `gemini-embedding-001 @ 768` as the default API embedder in `config.py`/`.env.example` for lightweight stateless cloud deploys (`Dockerfile` / Render 512 MB RAM), with `1,649 / 2,013` vectors already cached.
+- **Boundary & threshold observations**:
+  - Question missed from top 5 by `bge-small`: Q3 (`"Is the version key still needed in compose.yaml?"`, landed at rank `6` behind general Compose CLI versioning chunks), whereas `MiniLM` ranked it `#1` but completely missed Q8 (`MAINTAINER` deprecation) outside top 20 because generic deprecation policy docs outranked the `Dockerfile` instruction section.
+  - Score gap on `local:BAAI/bge-small-en-v1.5`: Best score on unanswerable Q7 (`AWS cloud bill`) = `0.65` (`0.648`), while lowest best score on an answerable question = `0.704` (Q6) and median answerable = `0.80`.
+- **One thing that went wrong today, and how I fixed it**: `gemini-embedding-001` hit Google AI Studio's per-day Free Tier request limit (`1,000` inputs/day) at `1,649 / 2,013` chunks. Rather than fabricating or halting on partial results, installed the optional `local` dependency group (`fastembed`) and completed 100% of all `2,013` chunks across two local models (`BAAI/bge-small-en-v1.5` and `all-MiniLM-L6-v2`) with zero quota limits while preserving all `1,649` cached Gemini vectors safely in `embedding_cache`.
+
+## D13 · HNSW Index Benchmark
+
+<!-- index_bench:start -->
+Measured on `2,113` indexed chunks (`vector(384)`, strategy `structure`, `30` queries, `k=10`):
+
+| Mode | `hnsw.ef_search` | Recall@10 | p50 (ms) | p95 (ms) |
+|---|---:|---:|---:|---:|
+| exact (seq scan) | - | 100.0% | 321.6 | 359.0 |
+| hnsw | 10 | 95.7% | 272.2 | 341.0 |
+| hnsw | 40 | 100.0% | 287.1 | 309.1 |
+| hnsw | 100 | 100.0% | 288.2 | 308.9 |
+
+`EXPLAIN (ANALYZE, BUFFERS)` (`hnsw.ef_search = 40`):
+
+```text
+Limit  (cost=284.08..328.22 rows=10 width=16) (actual time=0.396..0.436 rows=10.00 loops=1)
+  Buffers: shared hit=562
+  ->  Index Scan using ix_chunks_embedding_hnsw on chunks  (cost=284.08..6247.56 rows=1351 width=16) (actual time=0.395..0.434 rows=10.00 loops=1)
+        Order By: (embedding <=> '[<384-dim vector>]'::vector)
+        Filter: ((embedding IS NOT NULL) AND ((kind)::text <> 'parent'::text) AND ((strategy)::text = 'structure'::text))
+        Index Searches: 1
+        Buffers: shared hit=562
+Planning:
+  Buffers: shared hit=1
+Planning Time: 0.131 ms
+Execution Time: 0.466 ms
+```
+<!-- index_bench:end -->
+
+### HNSW Observations & API Verification
+- **Index configuration & choice**: Created `ix_chunks_embedding_hnsw` (`USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64)`) via Alembic migration `d6817fb77871` on `chunks.embedding` (`vector(384)`), populated for all `2,113` leaf chunks (`structure` strategy) from `local:BAAI/bge-small-en-v1.5`.
+- **`ef_search` trade-off**: At `ef_search = 10`, recall@10 dropped to `95.7%`; **`ef_search = 40`** achieved **`100.0%` recall@10** with `287.1 ms` p50 / `309.1 ms` p95 end-to-end (including Neon Singapore network RTT; Postgres server-side index execution time was `0.466 ms`, vs `321.6 ms` p50 / `359.0 ms` p95 for sequential exact scan). Kept `hnsw_ef_search = 40` as default.
+- **`GET /v1/search` live check**: Tested `/v1/search?q=multi-stage+build&filters=product:build,topic:docker&k=3` against Neon PostgreSQL → `HTTP 200 OK`, returning top match `"Use multi-stage builds"` (p. 1, score `0.7772`).

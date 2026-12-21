@@ -1,0 +1,10 @@
+{"q": "What is a multi-stage build?", "expect": [{"doc": "multi-stage", "page": 1}]}
+{"q": "What is the difference between CMD and ENTRYPOINT?", "expect": [{"doc": "reference/dockerfile", "page": 14}, {"doc": "reference/dockerfile", "page": 28}]}
+{"q": "Is the version key still needed in compose.yaml?", "expect": [{"doc": "version-and-name", "page": 1}]}
+{"q": "Our FastAPI image is 1.8 GB on python:3.12, rebuilds take 9 minutes after every code change and it runs as root. Rewrite the Dockerfile and explain each change with the expected size and build time.", "expect": [{"doc": "best-practices", "page": 1}, {"doc": "cache/optimize"}]}
+{"q": "Compare bind mounts, named volumes and tmpfs mounts.", "expect": [{"doc": "engine/storage/volumes", "page": 1}, {"doc": "engine/storage/bind-mounts", "page": 1}, {"doc": "engine/storage/tmpfs", "page": 1}]}
+{"q": "Why did our production container restart at 2 a.m.?", "expect": [{"doc": "compose/how-tos/production", "page": 1}, {"doc": "compose-file/services", "page": 8}, {"doc": "compose-file/deploy", "page": 3}]}
+{"q": "What is our company AWS cloud bill for our ECS clusters this month?", "expect": []}
+{"q": "Why is the MAINTAINER instruction deprecated in Dockerfiles and what should be used instead?", "expect": [{"doc": "reference/dockerfile", "page": 15}]}
+{"q": "How does BuildKit cache mount (--mount=type=cache) speed up package installations compared to standard builds?", "expect": [{"doc": "cache/optimize", "page": 4}, {"doc": "reference/dockerfile", "page": 10}]}
+{"q": "What is the difference between running Docker in rootless mode versus declaring USER inside a Dockerfile?", "expect": [{"doc": "best-practices", "page": 10}, {"doc": "best-practices.md", "page": 11}]}

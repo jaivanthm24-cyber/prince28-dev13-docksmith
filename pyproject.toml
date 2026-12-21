@@ -13,6 +13,7 @@ dependencies = [
     "asyncpg>=0.30.0",
     "fastapi>=0.115.0",
     "httpx>=0.28.1",
+    "pgvector>=0.5.1",
     "protego>=0.7.0",
     "pydantic-settings>=2.6.0",
     "pymupdf>=1.26,<2",
@@ -37,6 +38,9 @@ dev = [
     "pytest-asyncio>=1.5.0",
     "pytest-cov>=7.1.0",
     "ruff>=0.17.5",
+]
+local = [
+    "fastembed>=0.10.0",
 ]
 
 [tool.ruff]
