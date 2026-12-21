@@ -765,3 +765,37 @@ Rank of the first right chunk for every question (- = not in the top 20):
   - Question missed from top 5 by `bge-small`: Q3 (`"Is the version key still needed in compose.yaml?"`, landed at rank `6` behind general Compose CLI versioning chunks), whereas `MiniLM` ranked it `#1` but completely missed Q8 (`MAINTAINER` deprecation) outside top 20 because generic deprecation policy docs outranked the `Dockerfile` instruction section.
   - Score gap on `local:BAAI/bge-small-en-v1.5`: Best score on unanswerable Q7 (`AWS cloud bill`) = `0.65` (`0.648`), while lowest best score on an answerable question = `0.704` (Q6) and median answerable = `0.80`.
 - **One thing that went wrong today, and how I fixed it**: `gemini-embedding-001` hit Google AI Studio's per-day Free Tier request limit (`1,000` inputs/day) at `1,649 / 2,013` chunks. Rather than fabricating or halting on partial results, installed the optional `local` dependency group (`fastembed`) and completed 100% of all `2,013` chunks across two local models (`BAAI/bge-small-en-v1.5` and `all-MiniLM-L6-v2`) with zero quota limits while preserving all `1,649` cached Gemini vectors safely in `embedding_cache`.
+
+## D13 · HNSW Index Benchmark
+
+<!-- index_bench:start -->
+Measured on `2,113` indexed chunks (`vector(384)`, strategy `structure`, `30` queries, `k=10`):
+
+| Mode | `hnsw.ef_search` | Recall@10 | p50 (ms) | p95 (ms) |
+|---|---:|---:|---:|---:|
+| exact (seq scan) | - | 100.0% | 321.6 | 359.0 |
+| hnsw | 10 | 95.7% | 272.2 | 341.0 |
+| hnsw | 40 | 100.0% | 287.1 | 309.1 |
+| hnsw | 100 | 100.0% | 288.2 | 308.9 |
+
+`EXPLAIN (ANALYZE, BUFFERS)` (`hnsw.ef_search = 40`):
+
+```text
+Limit  (cost=284.08..328.22 rows=10 width=16) (actual time=0.396..0.436 rows=10.00 loops=1)
+  Buffers: shared hit=562
+  ->  Index Scan using ix_chunks_embedding_hnsw on chunks  (cost=284.08..6247.56 rows=1351 width=16) (actual time=0.395..0.434 rows=10.00 loops=1)
+        Order By: (embedding <=> '[<384-dim vector>]'::vector)
+        Filter: ((embedding IS NOT NULL) AND ((kind)::text <> 'parent'::text) AND ((strategy)::text = 'structure'::text))
+        Index Searches: 1
+        Buffers: shared hit=562
+Planning:
+  Buffers: shared hit=1
+Planning Time: 0.131 ms
+Execution Time: 0.466 ms
+```
+<!-- index_bench:end -->
+
+### HNSW Observations & API Verification
+- **Index configuration & choice**: Created `ix_chunks_embedding_hnsw` (`USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64)`) via Alembic migration `d6817fb77871` on `chunks.embedding` (`vector(384)`), populated for all `2,113` leaf chunks (`structure` strategy) from `local:BAAI/bge-small-en-v1.5`.
+- **`ef_search` trade-off**: At `ef_search = 10`, recall@10 dropped to `95.7%`; **`ef_search = 40`** achieved **`100.0%` recall@10** with `287.1 ms` p50 / `309.1 ms` p95 end-to-end (including Neon Singapore network RTT; Postgres server-side index execution time was `0.466 ms`, vs `321.6 ms` p50 / `359.0 ms` p95 for sequential exact scan). Kept `hnsw_ef_search = 40` as default.
+- **`GET /v1/search` live check**: Tested `/v1/search?q=multi-stage+build&filters=product:build,topic:docker&k=3` against Neon PostgreSQL → `HTTP 200 OK`, returning top match `"Use multi-stage builds"` (p. 1, score `0.7772`).

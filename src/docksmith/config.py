@@ -61,6 +61,10 @@ class Settings(BaseSettings):
     embed_batch: int = 16  # texts per request
     embed_tpm: int = 25000  # tokens a minute (the free limit is a little higher)
 
+    # Vector search & HNSW (Day 13).
+    vector_dims: int = 384
+    hnsw_ef_search: int = 40
+
     @field_validator("database_url", mode="before")
     @classmethod
     def _normalize_db_url(cls, v: str) -> str:

@@ -25,6 +25,7 @@ from docksmith.ingest.fetch import RETRYABLE, HostGate, Robots, Source, fetch_on
 from docksmith.ingest.parse import ParseError, parse_file
 from docksmith.ingest.store import document_id, save_document, save_failure
 from docksmith.llm.extract import document_text, extract, save
+from docksmith.retrieval.vector import sync_chunk_embeddings
 
 logger = logging.getLogger("docksmith.worker")
 GITHUB_BLOB = re.compile(r"^https://github\.com/([^/]+/[^/]+)/blob/[^/]+/(.+)$")
@@ -183,6 +184,14 @@ async def process(ctx: dict, session: AsyncSession, item: IngestItem) -> tuple[s
                 pace=ctx.get("embed_pace"),
                 document_id=document.id,
             )
+            if embedder.dims == settings.vector_dims:
+                await sync_chunk_embeddings(
+                    session,
+                    embedder.model,
+                    embedder.dims,
+                    strategy=settings.chunk_strategy,
+                    document_id=document.id,
+                )
             if made["embedded"]:
                 status = "done"
         except EmbeddingError as error:

@@ -14,7 +14,9 @@ from docksmith.config import Settings
 from docksmith.db.ingest_jobs import IngestRepository
 from docksmith.db.llm_calls import UsageRepository
 from docksmith.db.repository import DocumentRepository
+from docksmith.ingest.embed import Embedder, build_embedder
 from docksmith.llm.gateway import LLMGateway
+from docksmith.retrieval.vector import VectorSearchRepository
 from docksmith.workers.queue import Queue
 
 
@@ -54,6 +56,31 @@ async def get_ingest_repo(
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> IngestRepository:
     return IngestRepository(session)
+
+
+async def get_search_repo(
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> VectorSearchRepository:
+    return VectorSearchRepository(session)
+
+
+def get_embedder(request: Request) -> Embedder:
+    """Build and cache the active embedder on app.state (returns 503 if unconfigured)."""
+    state = request.app.state
+    cached = getattr(state, "embedder", None)
+    if cached is not None:
+        return cached
+    try:
+        embedder = build_embedder(state.settings)
+    except ImportError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Local embedder dependencies (fastembed) are not installed.",
+        ) from exc
+    if embedder is None:
+        raise HTTPException(status_code=503, detail="No embedder API key is configured.")
+    state.embedder = embedder
+    return embedder
 
 
 async def get_queue(request: Request) -> Queue:
@@ -96,6 +123,8 @@ def require_admin(request: Request, x_admin_token: Annotated[str, Header()] = ""
 
 SettingsDep = Annotated[Settings, Depends(get_app_settings)]
 IngestRepoDep = Annotated[IngestRepository, Depends(get_ingest_repo)]
+SearchDep = Annotated[VectorSearchRepository, Depends(get_search_repo)]
+EmbedderDep = Annotated[Embedder, Depends(get_embedder)]
 QueueDep = Annotated[Queue, Depends(get_queue)]
 ManifestDep = Annotated[list[dict], Depends(get_manifest)]
 GatewayDep = Annotated[LLMGateway, Depends(get_gateway)]
