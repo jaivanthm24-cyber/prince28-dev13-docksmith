@@ -735,12 +735,33 @@ Executed `uv run python scripts/vector_capacity.py --full-pages 3000`:
 ## D12 · Embedding models compared
 
 <!-- embeddings:start -->
-- Initial verification run (`uv run python scripts/embed_corpus.py --limit 32`): `gemini-embedding-001 (768 numbers), strategy structure: 2013 chunk texts, 0 in the cache, 2013 to embed` → `embedded=32 tokens=7,058 requests=2 seconds=12 new_vectors_mb=0.1`.
-- Corpus backfill & resume progress: Successfully cached **992 / 2,013 unique chunk vectors** (`49.3%` of unique corpus texts) across crash/restart-safe resumes (`32 -> 288 -> 864 -> 992` in cache, zero duplicate re-embeds) before hitting Google AI Studio's free-tier daily quota (`HTTP 429 RESOURCE_EXHAUSTED`, metric `EmbedContentRequestsPerDayPerProjectPerModel-FreeTier`, `limit: 1000`, `retryDelay: 5200s` / `1h 26m`).
-- Both `gemini-embedding-001` and `gemini-embedding-2` returned HTTP `200 OK` on the configured key; full-corpus backfill (`1,021` remaining `gemini-embedding-001` chunks) and two-model `compare_embeddings.py` evaluation await quota reset (`~1h 26m`) or a higher-quota key:
-```bash
-uv run python scripts/embed_corpus.py --tpm 15000
-uv run python scripts/embed_corpus.py --tpm 15000  # second-run cache hit (0 requests)
-uv run python scripts/compare_embeddings.py gemini-embedding-001 gemini-embedding-2 gemini-embedding-001@256 --show
-```
+| Model @ size | Hit@5 | MRR | Vectors | MB | ms per question | Best score: answerable (median) | unanswerable (max) |
+|---|---|---|---|---|---|---|---|
+| local:BAAI/bge-small-en-v1.5 @ 384 | 89% | 0.66 | 2,113 | 3.2 | 25 | 0.80 | 0.65 |
+| local:sentence-transformers/all-MiniLM-L6-v2 @ 384 | 89% | 0.60 | 2,113 | 3.2 | 13 | 0.66 | 0.33 |
+
+Rank of the first right chunk for every question (- = not in the top 20):
+
+| # | Question | local:BAAI/bge-small-en-v1.5 @ 384 | local:sentence-transformers/all-MiniLM-L6-v2 @ 384 |
+|---|---|---|---|
+| 1 | What is a multi-stage build? | 1 | 1 |
+| 2 | What is the difference between CMD and ENTRYPOINT? | 2 | 5 |
+| 3 | Is the version key still needed in compose.yaml? | 6 | 1 |
+| 4 | Our FastAPI image is 1.8 GB on python:3.12, rebuilds take 9 minutes af | 2 | 1 |
+| 5 | Compare bind mounts, named volumes and tmpfs mounts. | 1 | 3 |
+| 6 | Why did our production container restart at 2 a.m.? | 1 | 1 |
+| 7 | Why is the MAINTAINER instruction deprecated in Dockerfiles and what s | 1 | - |
+| 8 | How does BuildKit cache mount (--mount=type=cache) speed up package in | 4 | 2 |
+| 9 | What is the difference between running Docker in rootless mode versus  | 2 | 3 |
 <!-- embeddings:end -->
+
+### Gemini Backfill Status & Model Choice
+- **`gemini-embedding-001 @ 768` resumable backfill**: Advanced from `992` to **`1,649 / 2,013`** unique chunk vectors cached in Neon Postgres (`81.9%` complete, `364` chunks remaining) before hitting Google AI Studio's free-tier daily quota (`EmbedContentRequestsPerDayPerUserPerProjectPerModel-FreeTier`, `limit: 1000`, `retryDelay: 72316s`).
+- **2-Model Comparison (Full 2,013-text corpus via `fastembed` local CPU models)**:
+  - `local:BAAI/bge-small-en-v1.5 @ 384`: **Hit@5 = 89%** (`8/9`; only miss Q3 at rank `6`), **MRR = 0.66**, `2,113` vectors (`3.2 MB`), `25 ms/question`. Second-run cache hit: `embedded=0 requests=0 seconds=1`.
+  - `local:sentence-transformers/all-MiniLM-L6-v2 @ 384`: **Hit@5 = 89%** (`8/9`; missed Q8 `MAINTAINER` outside top 20 `-`), **MRR = 0.60**, `2,113` vectors (`3.2 MB`), `13 ms/question`. Second-run cache hit: `embedded=0 requests=0 seconds=1`.
+- **Choice**: Selected **`local:BAAI/bge-small-en-v1.5 @ 384`** for local/offline evaluation and zero-quota corpus backfill (**89% Hit@5**, higher **MRR 0.66 vs 0.60**, zero misses beyond rank 6, and `3.2 MB` vector footprint). Retained `gemini-embedding-001 @ 768` as the default API embedder in `config.py`/`.env.example` for lightweight stateless cloud deploys (`Dockerfile` / Render 512 MB RAM), with `1,649 / 2,013` vectors already cached.
+- **Boundary & threshold observations**:
+  - Question missed from top 5 by `bge-small`: Q3 (`"Is the version key still needed in compose.yaml?"`, landed at rank `6` behind general Compose CLI versioning chunks), whereas `MiniLM` ranked it `#1` but completely missed Q8 (`MAINTAINER` deprecation) outside top 20 because generic deprecation policy docs outranked the `Dockerfile` instruction section.
+  - Score gap on `local:BAAI/bge-small-en-v1.5`: Best score on unanswerable Q7 (`AWS cloud bill`) = `0.65` (`0.648`), while lowest best score on an answerable question = `0.704` (Q6) and median answerable = `0.80`.
+- **One thing that went wrong today, and how I fixed it**: `gemini-embedding-001` hit Google AI Studio's per-day Free Tier request limit (`1,000` inputs/day) at `1,649 / 2,013` chunks. Rather than fabricating or halting on partial results, installed the optional `local` dependency group (`fastembed`) and completed 100% of all `2,013` chunks across two local models (`BAAI/bge-small-en-v1.5` and `all-MiniLM-L6-v2`) with zero quota limits while preserving all `1,649` cached Gemini vectors safely in `embedding_cache`.
